@@ -477,6 +477,7 @@ class VLLMProvider:
             self.config.get("timeout"), key="timeout", default=DEFAULT_TIMEOUT
         )
         self._tokenize_mode: str | None = None
+        self._tokenize_supports_tools: bool = True
         self._tokenize_lock: asyncio.Lock | None = None
 
         # Inter-chunk idle timeout for streaming (seconds).
@@ -1167,7 +1168,44 @@ class VLLMProvider:
                             )
                         )
 
-            out.append({"role": str(role), "content": "\n".join(pieces)})
+            msg_dict: dict[str, Any] = {"role": str(role), "content": "\n".join(pieces)}
+            if str(role) == "tool":
+                tc_id = msg.get("tool_call_id") if is_dict else getattr(msg, "tool_call_id", None)
+                if isinstance(tc_id, str) and tc_id:
+                    msg_dict["tool_call_id"] = tc_id
+            out.append(msg_dict)
+        return out
+
+    @staticmethod
+    def _to_chat_tokenize_tools(tools: list[Any]) -> list[dict[str, Any]]:
+        """Project ToolSpec list into Chat-Completions tool schema expected by vLLM /tokenize."""
+        out: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                if isinstance(tool.get("function"), dict):
+                    out.append(tool)
+                else:
+                    out.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": tool.get("name", ""),
+                                "description": tool.get("description", ""),
+                                "parameters": tool.get("parameters", {}),
+                            },
+                        }
+                    )
+            else:
+                out.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": getattr(tool, "name", ""),
+                            "description": getattr(tool, "description", "") or "",
+                            "parameters": getattr(tool, "parameters", {}) or {},
+                        },
+                    }
+                )
         return out
 
     async def _count_tokens_via_tokenize(
@@ -1187,7 +1225,8 @@ class VLLMProvider:
         if self.api_key and self.api_key != "EMPTY":
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload: dict[str, Any] = {"model": model, "messages": wire_messages}
-        if wire_tools:
+        sent_tools = bool(wire_tools and self._tokenize_supports_tools)
+        if sent_tools:
             payload["tools"] = wire_tools
         try:
             tok_timeout = min(self.timeout, 5.0) if self.timeout is not None else 5.0
@@ -1197,8 +1236,16 @@ class VLLMProvider:
                     json=payload,
                     headers=headers,
                 )
+                if resp.status_code in {400, 422} and sent_tools:
+                    # Cache tool rejection on /tokenize and retry once without tools.
+                    self._tokenize_supports_tools = False
+                    resp = await http_client.post(
+                        f"{origin}/tokenize",
+                        json={"model": model, "messages": wire_messages},
+                        headers=headers,
+                    )
             if resp.status_code != 200:
-                if self._tokenize_mode is None and resp.status_code in {404, 405, 501}:
+                if resp.status_code in {400, 404, 405, 422, 501}:
                     self._tokenize_mode = "unsupported"
                 return None
             data = resp.json()
@@ -1301,7 +1348,7 @@ class VLLMProvider:
             async def _count_and_decide() -> dict[str, Any]:
                 chat_msgs = self._to_chat_tokenize_messages(list(request.messages))
                 wire_tools = (
-                    self._convert_tools_from_request(request.tools)
+                    self._to_chat_tokenize_tools(list(request.tools))
                     if request.tools
                     else None
                 )

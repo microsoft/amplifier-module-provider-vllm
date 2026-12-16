@@ -132,6 +132,64 @@ async def test_vllm_request_budget_includes_top_level_tool_calls_with_empty_cont
 
 
 @pytest.mark.asyncio
+async def test_vllm_request_budget_sends_chat_schema_tools_and_caches_400_rejection() -> None:
+    from amplifier_core.message_models import ToolSpec
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            import json as _json
+
+            body = _json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            # Simulate a backend rejecting tools on /tokenize with 400
+            if "tools" in body:
+                return httpx.Response(400, json={"error": "tools unsupported"})
+            return httpx.Response(200, json={"count": 321})
+        return httpx.Response(404)
+
+    provider = VLLMProvider(
+        base_url="http://127.0.0.1:8005/v1",
+        config={"default_model": "qwen-test", "context_window": 65536},
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8005/v1",
+        api_key="EMPTY",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        req = ChatRequest(
+            messages=[
+                Message(role="user", content="run tool"),
+                Message(role="tool", tool_call_id="call_42", content="ok"),
+            ],
+            tools=[
+                ToolSpec(
+                    name="read_file",
+                    description="Read file",
+                    parameters={"type": "object", "properties": {}},
+                )
+            ],
+        )
+        d1 = await provider.request_budget(req, context_estimate=50)
+        assert d1["estimated_input_tokens"] >= 321 + 128
+        # First call sent Chat-Completions tool schema (nested function key) + tool_call_id
+        assert seen_payloads[0]["tools"][0]["function"]["name"] == "read_file"
+        assert seen_payloads[0]["messages"][1]["tool_call_id"] == "call_42"
+        # Retry succeeded without tools and cached _tokenize_supports_tools = False
+        assert provider._tokenize_supports_tools is False
+        assert len(seen_payloads) == 2
+
+        # Second budget call skips tools immediately (only 1 POST, not 2)
+        await provider.request_budget(req, context_estimate=50)
+        assert len(seen_payloads) == 3
+        assert "tools" not in seen_payloads[2]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_vllm_request_budget_caches_unsupported_tokenize_and_strips_images() -> None:
     calls = 0
 
