@@ -1050,37 +1050,79 @@ class VLLMProvider:
         return stripped
 
     @staticmethod
-    def _strip_media_for_budget(value: Any) -> tuple[Any, int]:
-        if isinstance(value, dict):
-            btype = value.get("type")
-            if btype == "image" and isinstance(value.get("source"), dict):
-                return {"type": "image"}, 1
-            if btype == "image_url" and "image_url" in value:
-                return {"type": "image_url"}, 1
-            if btype == "input_image" and "image_url" in value:
-                return {"type": "input_image"}, 1
-            out: dict[str, Any] = {}
-            imgs = 0
-            changed = False
-            for k, v in value.items():
-                nv, ni = VLLMProvider._strip_media_for_budget(v)
-                imgs += ni
-                if nv is not v:
-                    changed = True
-                out[k] = nv
-            return (out if changed else value), imgs
-        if isinstance(value, list):
-            out_list = []
-            imgs = 0
-            changed = False
-            for item in value:
-                ni, cnt = VLLMProvider._strip_media_for_budget(item)
-                imgs += cnt
-                if ni is not item:
-                    changed = True
-                out_list.append(ni)
-            return (out_list if changed else value), imgs
-        return value, 0
+    def _strip_media_for_budget(dumped_request: Any) -> tuple[Any, int]:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request, 0
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request, 0
+        new_messages = []
+        imgs = 0
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    imgs += 1
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    imgs += 1
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return ({**dumped_request, "messages": new_messages} if changed else dumped_request), imgs
+
+    @staticmethod
+    def _to_chat_tokenize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """Project Amplifier messages to minimal chat-format messages without internal metadata."""
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            role = getattr(msg, "role", None) or (msg.get("role") if isinstance(msg, dict) else "user")
+            content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                pieces: list[str] = []
+                for block in content:
+                    if isinstance(block, dict):
+                        if isinstance(block.get("text"), str):
+                            pieces.append(block["text"])
+                        elif block.get("type") in {"tool_call", "tool_use"}:
+                            pieces.append(json.dumps({"name": block.get("name"), "input": block.get("input")}, ensure_ascii=False))
+                        elif block.get("type") == "tool_result":
+                            pieces.append(str(block.get("output", "")))
+                    else:
+                        if isinstance(getattr(block, "text", None), str):
+                            pieces.append(block.text)
+                        elif getattr(block, "type", None) in {"tool_call", "tool_use"}:
+                            pieces.append(json.dumps({"name": getattr(block, "name", None), "input": getattr(block, "input", None)}, ensure_ascii=False))
+                        elif getattr(block, "type", None) == "tool_result":
+                            pieces.append(str(getattr(block, "output", "")))
+                text = "\n".join(pieces)
+            else:
+                text = "" if content is None else str(content)
+            out.append({"role": str(role), "content": text})
+        return out
 
     async def _count_tokens_via_tokenize(
         self,
@@ -1117,11 +1159,17 @@ class VLLMProvider:
             if not isinstance(data, dict):
                 return None
             if isinstance(data.get("count"), int) and not isinstance(data.get("count"), bool):
-                self._tokenize_mode = "vllm_chat"
-                return max(0, data["count"])
+                raw_count = data["count"]
+                if raw_count > 0 or (raw_count == 0 and not wire_messages):
+                    self._tokenize_mode = "vllm_chat"
+                    return raw_count
+                return None
             if isinstance(data.get("tokens"), list):
-                self._tokenize_mode = "vllm_chat"
-                return len(data["tokens"])
+                tok_len = len(data["tokens"])
+                if tok_len > 0 or not wire_messages:
+                    self._tokenize_mode = "vllm_chat"
+                    return tok_len
+                return None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1151,21 +1199,18 @@ class VLLMProvider:
         allowance = max(1, context_window - output_reserve)
         dumped = request.model_dump(mode="json", exclude_none=True)
         sanitized, image_count = self._strip_media_for_budget(dumped)
-        measurement: dict[str, Any] | None = None
         if (
             counted_input_tokens is not None
             and image_count == 0
             and isinstance(counted_input_tokens, int)
             and not isinstance(counted_input_tokens, bool)
-            and counted_input_tokens >= 0
+            and counted_input_tokens > 0
         ):
-            margin = max(64, math.ceil(counted_input_tokens * 0.03))
+            # vLLM's /tokenize counts chat-template messages while complete() uses the
+            # Responses API envelope; keep a generous framing margin and report this as
+            # an informed provider estimate rather than claiming exact Responses-API count.
+            margin = max(128, math.ceil(counted_input_tokens * 0.08))
             estimated = counted_input_tokens + margin
-            measurement = {
-                "kind": "provider_count",
-                "source": "vllm.tokenize",
-                "input_tokens": int(counted_input_tokens),
-            }
         else:
             serialized = len(
                 json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1180,16 +1225,13 @@ class VLLMProvider:
                 context_estimate - 1,
                 max(1, math.floor(context_estimate * allowance / estimated) - 1),
             )
-        decision: dict[str, Any] = {
+        return {
             "estimated_input_tokens": max(0, int(estimated)),
             "input_limit_tokens": int(allowance),
             "max_output_tokens": int(output_reserve),
             "context_token_budget": max(0, int(target)),
             "context_window_tokens": int(context_window),
         }
-        if measurement is not None:
-            decision["measurement"] = measurement
-        return decision
 
     def request_budget(
         self,
@@ -1204,19 +1246,20 @@ class VLLMProvider:
             raise ValueError("context_estimate must be a nonnegative integer")
         options: dict[str, Any] = dict(request_options or {})
         options.update(kwargs)
-        model = str(request.model or options.get("model") or self.default_model)
+        # Match complete() model resolution: kwargs/options["model"] -> self.default_model
+        model = str(options.get("model") or self.default_model)
         dumped = request.model_dump(mode="json", exclude_none=True)
         _, image_count = self._strip_media_for_budget(dumped)
         if self.base_url and self._tokenize_mode != "unsupported" and image_count == 0:
 
             async def _count_and_decide() -> dict[str, Any]:
-                raw_msgs = [m.model_dump(mode="json", exclude_none=True) for m in request.messages]
+                chat_msgs = self._to_chat_tokenize_messages(list(request.messages))
                 wire_tools = (
                     self._convert_tools_from_request(request.tools)
                     if request.tools
                     else None
                 )
-                counted = await self._count_tokens_via_tokenize(model, raw_msgs, wire_tools)
+                counted = await self._count_tokens_via_tokenize(model, chat_msgs, wire_tools)
                 return self._build_budget_decision(
                     request,
                     model=model,

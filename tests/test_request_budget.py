@@ -13,9 +13,14 @@ from amplifier_module_provider_vllm import VLLMProvider
 
 
 @pytest.mark.asyncio
-async def test_vllm_request_budget_uses_tokenize_provider_count() -> None:
+async def test_vllm_request_budget_uses_tokenize_estimate_and_strips_metadata() -> None:
+    captured_payload: dict = {}
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/tokenize":
+            import json as _json
+
+            captured_payload.update(_json.loads(request.content.decode("utf-8")))
             return httpx.Response(200, json={"count": 512, "max_model_len": 65536})
         return httpx.Response(404)
 
@@ -34,13 +39,45 @@ async def test_vllm_request_budget_uses_tokenize_provider_count() -> None:
         assert inspect.isawaitable(pending)
         decision = await pending
         assert provider._tokenize_mode == "vllm_chat"
-        assert decision["measurement"] == {
-            "kind": "provider_count",
-            "source": "vllm.tokenize",
-            "input_tokens": 512,
-        }
-        assert decision["estimated_input_tokens"] >= 512 + 64
+        # Responses-API provider does not mislabel chat /tokenize as exact provider_count
+        assert "measurement" not in decision
+        assert decision["estimated_input_tokens"] >= 512 + 128
         assert decision["context_window_tokens"] == 65536
+        assert captured_payload["model"] == "qwen-test"
+        assert captured_payload["messages"] == [{"role": "user", "content": "hello vllm"}]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_vllm_request_budget_model_precedence_matches_complete() -> None:
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            import json as _json
+
+            seen_models.append(_json.loads(request.content.decode("utf-8"))["model"])
+            return httpx.Response(200, json={"count": 200})
+        return httpx.Response(404)
+
+    provider = VLLMProvider(
+        base_url="http://127.0.0.1:8003/v1",
+        config={"default_model": "qwen-default", "context_window": 65536},
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8003/v1",
+        api_key="EMPTY",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        req = ChatRequest(
+            messages=[Message(role="user", content="hello")],
+            model="ignored-request-model",
+        )
+        await provider.request_budget(req, context_estimate=20)
+        await provider.request_budget(req, context_estimate=20, model="kwarg-model")
+        assert seen_models == ["qwen-default", "kwarg-model"]
     finally:
         await provider.close()
 
