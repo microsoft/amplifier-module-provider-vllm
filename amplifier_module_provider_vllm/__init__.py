@@ -1220,13 +1220,16 @@ class VLLMProvider:
         if http_client is None or not hasattr(http_client, "post"):
             self._tokenize_mode = "unsupported"
             return None
+        if wire_tools and not self._tokenize_supports_tools:
+            # Server previously rejected tools on /tokenize; fall back immediately to
+            # the full serialized estimate (which includes all tool schemas) with 0 POSTs.
+            return None
         origin = self._endpoint_origin(self.base_url)
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key and self.api_key != "EMPTY":
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload: dict[str, Any] = {"model": model, "messages": wire_messages}
-        sent_tools = bool(wire_tools and self._tokenize_supports_tools)
-        if sent_tools:
+        if wire_tools:
             payload["tools"] = wire_tools
         try:
             tok_timeout = min(self.timeout, 5.0) if self.timeout is not None else 5.0
@@ -1236,16 +1239,12 @@ class VLLMProvider:
                     json=payload,
                     headers=headers,
                 )
-                if resp.status_code in {400, 422} and sent_tools:
-                    # Cache tool rejection on /tokenize and retry once without tools.
-                    self._tokenize_supports_tools = False
-                    resp = await http_client.post(
-                        f"{origin}/tokenize",
-                        json={"model": model, "messages": wire_messages},
-                        headers=headers,
-                    )
             if resp.status_code != 200:
-                if resp.status_code in {400, 404, 405, 422, 501}:
+                if wire_tools and resp.status_code in {400, 422}:
+                    # Cache tool rejection and fall back to the full serialized estimate
+                    # so tool schemas are never omitted from budget accounting.
+                    self._tokenize_supports_tools = False
+                elif resp.status_code in {400, 404, 405, 422, 501}:
                     self._tokenize_mode = "unsupported"
                 return None
             data = resp.json()

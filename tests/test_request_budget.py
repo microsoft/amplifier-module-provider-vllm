@@ -173,18 +173,23 @@ async def test_vllm_request_budget_sends_chat_schema_tools_and_caches_400_reject
             ],
         )
         d1 = await provider.request_budget(req, context_estimate=50)
-        assert d1["estimated_input_tokens"] >= 321 + 128
         # First call sent Chat-Completions tool schema (nested function key) + tool_call_id
         assert seen_payloads[0]["tools"][0]["function"]["name"] == "read_file"
         assert seen_payloads[0]["messages"][1]["tool_call_id"] == "call_42"
-        # Retry succeeded without tools and cached _tokenize_supports_tools = False
+        # Tool rejection cached -> fell back cleanly to full serialized estimate (including tools)
         assert provider._tokenize_supports_tools is False
-        assert len(seen_payloads) == 2
+        assert len(seen_payloads) == 1
+        assert d1["estimated_input_tokens"] >= 50
 
-        # Second budget call skips tools immediately (only 1 POST, not 2)
+        # Subsequent tool-bearing budget call makes ZERO wasted /tokenize POSTs
         await provider.request_budget(req, context_estimate=50)
-        assert len(seen_payloads) == 3
-        assert "tools" not in seen_payloads[2]
+        assert len(seen_payloads) == 1
+
+        # Tool-free requests still tokenize normally
+        no_tools_req = ChatRequest(messages=[Message(role="user", content="plain prompt")])
+        d_plain = await provider.request_budget(no_tools_req, context_estimate=50)
+        assert len(seen_payloads) == 2
+        assert d_plain["estimated_input_tokens"] >= 321 + 128
     finally:
         await provider.close()
 
