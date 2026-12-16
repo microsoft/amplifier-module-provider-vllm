@@ -476,6 +476,8 @@ class VLLMProvider:
         self.timeout = _coerce_float(
             self.config.get("timeout"), key="timeout", default=DEFAULT_TIMEOUT
         )
+        self._tokenize_mode: str | None = None
+        self._tokenize_lock: asyncio.Lock | None = None
 
         # Inter-chunk idle timeout for streaming (seconds).
         # Resolution: config -> VLLM_STREAM_IDLE_TIMEOUT env var -> default
@@ -1039,6 +1041,197 @@ class VLLMProvider:
             mo = out_ceiling
 
         return cw, mo
+
+    @staticmethod
+    def _endpoint_origin(base_url: str) -> str:
+        stripped = base_url.rstrip("/")
+        if stripped.endswith("/v1"):
+            return stripped[:-3]
+        return stripped
+
+    @staticmethod
+    def _strip_media_for_budget(value: Any) -> tuple[Any, int]:
+        if isinstance(value, dict):
+            btype = value.get("type")
+            if btype == "image" and isinstance(value.get("source"), dict):
+                return {"type": "image"}, 1
+            if btype == "image_url" and "image_url" in value:
+                return {"type": "image_url"}, 1
+            if btype == "input_image" and "image_url" in value:
+                return {"type": "input_image"}, 1
+            out: dict[str, Any] = {}
+            imgs = 0
+            changed = False
+            for k, v in value.items():
+                nv, ni = VLLMProvider._strip_media_for_budget(v)
+                imgs += ni
+                if nv is not v:
+                    changed = True
+                out[k] = nv
+            return (out if changed else value), imgs
+        if isinstance(value, list):
+            out_list = []
+            imgs = 0
+            changed = False
+            for item in value:
+                ni, cnt = VLLMProvider._strip_media_for_budget(item)
+                imgs += cnt
+                if ni is not item:
+                    changed = True
+                out_list.append(ni)
+            return (out_list if changed else value), imgs
+        return value, 0
+
+    async def _count_tokens_via_tokenize(
+        self,
+        model: str,
+        wire_messages: list[dict[str, Any]],
+        wire_tools: list[dict[str, Any]] | None,
+    ) -> int | None:
+        if not self.base_url or self._tokenize_mode == "unsupported":
+            return None
+        http_client = getattr(self.client, "_client", None)
+        if http_client is None or not hasattr(http_client, "post"):
+            self._tokenize_mode = "unsupported"
+            return None
+        origin = self._endpoint_origin(self.base_url)
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        payload: dict[str, Any] = {"model": model, "messages": wire_messages}
+        if wire_tools:
+            payload["tools"] = wire_tools
+        try:
+            tok_timeout = min(self.timeout, 5.0) if self.timeout is not None else 5.0
+            async with asyncio.timeout(tok_timeout):
+                resp = await http_client.post(
+                    f"{origin}/tokenize",
+                    json=payload,
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                if self._tokenize_mode is None and resp.status_code in {404, 405, 501}:
+                    self._tokenize_mode = "unsupported"
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            if isinstance(data.get("count"), int) and not isinstance(data.get("count"), bool):
+                self._tokenize_mode = "vllm_chat"
+                return max(0, data["count"])
+            if isinstance(data.get("tokens"), list):
+                self._tokenize_mode = "vllm_chat"
+                return len(data["tokens"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._tokenize_mode is None:
+                self._tokenize_mode = "unsupported"
+            logger.debug("[PROVIDER] vLLM /tokenize unavailable (%s)", type(exc).__name__)
+        return None
+
+    def _build_budget_decision(
+        self,
+        request: ChatRequest,
+        *,
+        model: str,
+        context_estimate: int,
+        options: dict[str, Any],
+        counted_input_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        import math
+
+        context_window, default_output = self._resolve_limits(model)
+        req_out = request.max_output_tokens or options.get("max_output_tokens") or options.get("max_tokens")
+        output_reserve = (
+            int(req_out)
+            if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
+            else default_output
+        )
+        allowance = max(1, context_window - output_reserve)
+        dumped = request.model_dump(mode="json", exclude_none=True)
+        sanitized, image_count = self._strip_media_for_budget(dumped)
+        measurement: dict[str, Any] | None = None
+        if (
+            counted_input_tokens is not None
+            and image_count == 0
+            and isinstance(counted_input_tokens, int)
+            and not isinstance(counted_input_tokens, bool)
+            and counted_input_tokens >= 0
+        ):
+            margin = max(64, math.ceil(counted_input_tokens * 0.03))
+            estimated = counted_input_tokens + margin
+            measurement = {
+                "kind": "provider_count",
+                "source": "vllm.tokenize",
+                "input_tokens": int(counted_input_tokens),
+            }
+        else:
+            serialized = len(
+                json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            )
+            estimated = max(context_estimate, math.ceil(serialized / 3.0))
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        decision: dict[str, Any] = {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(output_reserve),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+        if measurement is not None:
+            decision["measurement"] = measurement
+        return decision
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | Any:
+        """Return preflight input budget using vLLM /tokenize when available."""
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        model = str(request.model or options.get("model") or self.default_model)
+        dumped = request.model_dump(mode="json", exclude_none=True)
+        _, image_count = self._strip_media_for_budget(dumped)
+        if self.base_url and self._tokenize_mode != "unsupported" and image_count == 0:
+
+            async def _count_and_decide() -> dict[str, Any]:
+                raw_msgs = [m.model_dump(mode="json", exclude_none=True) for m in request.messages]
+                wire_tools = (
+                    self._convert_tools_from_request(request.tools)
+                    if request.tools
+                    else None
+                )
+                counted = await self._count_tokens_via_tokenize(model, raw_msgs, wire_tools)
+                return self._build_budget_decision(
+                    request,
+                    model=model,
+                    context_estimate=context_estimate,
+                    options=options,
+                    counted_input_tokens=counted,
+                )
+
+            return _count_and_decide()
+        return self._build_budget_decision(
+            request,
+            model=model,
+            context_estimate=context_estimate,
+            options=options,
+        )
 
     def _maybe_warn_truncated_input(
         self,
