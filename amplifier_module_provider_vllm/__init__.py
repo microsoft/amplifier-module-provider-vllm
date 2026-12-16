@@ -1094,34 +1094,80 @@ class VLLMProvider:
 
     @staticmethod
     def _to_chat_tokenize_messages(messages: list[Any]) -> list[dict[str, Any]]:
-        """Project Amplifier messages to minimal chat-format messages without internal metadata."""
+        """Project Amplifier messages (including top-level tool_calls) to minimal chat format."""
         out: list[dict[str, Any]] = []
         for msg in messages:
-            role = getattr(msg, "role", None) or (msg.get("role") if isinstance(msg, dict) else "user")
-            content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+            is_dict = isinstance(msg, dict)
+            role = (msg.get("role") if is_dict else getattr(msg, "role", None)) or "user"
+            content = msg.get("content") if is_dict else getattr(msg, "content", None)
+            pieces: list[str] = []
             if isinstance(content, str):
-                text = content
+                if content:
+                    pieces.append(content)
             elif isinstance(content, list):
-                pieces: list[str] = []
                 for block in content:
                     if isinstance(block, dict):
                         if isinstance(block.get("text"), str):
                             pieces.append(block["text"])
                         elif block.get("type") in {"tool_call", "tool_use"}:
-                            pieces.append(json.dumps({"name": block.get("name"), "input": block.get("input")}, ensure_ascii=False))
+                            pieces.append(
+                                json.dumps(
+                                    {"name": block.get("name"), "input": block.get("input")},
+                                    ensure_ascii=False,
+                                )
+                            )
                         elif block.get("type") == "tool_result":
                             pieces.append(str(block.get("output", "")))
                     else:
                         if isinstance(getattr(block, "text", None), str):
                             pieces.append(block.text)
                         elif getattr(block, "type", None) in {"tool_call", "tool_use"}:
-                            pieces.append(json.dumps({"name": getattr(block, "name", None), "input": getattr(block, "input", None)}, ensure_ascii=False))
+                            pieces.append(
+                                json.dumps(
+                                    {
+                                        "name": getattr(block, "name", None),
+                                        "input": getattr(block, "input", None),
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
                         elif getattr(block, "type", None) == "tool_result":
                             pieces.append(str(getattr(block, "output", "")))
-                text = "\n".join(pieces)
-            else:
-                text = "" if content is None else str(content)
-            out.append({"role": str(role), "content": text})
+            elif content is not None:
+                pieces.append(str(content))
+
+            # Include top-level assistant tool_calls (which complete() serializes as function_call items)
+            tool_calls = msg.get("tool_calls") if is_dict else getattr(msg, "tool_calls", None)
+            if isinstance(tool_calls, list) and tool_calls:
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        name = tc.get("name") or fn.get("name") or tc.get("tool")
+                        args = tc.get("arguments") if "arguments" in tc else fn.get("arguments")
+                        if args is None and "input" in tc:
+                            args = tc.get("input")
+                        pieces.append(
+                            json.dumps(
+                                {"id": tc.get("id"), "name": name, "arguments": args},
+                                ensure_ascii=False,
+                            )
+                        )
+                    else:
+                        fn = getattr(tc, "function", None)
+                        name = getattr(tc, "name", None) or getattr(fn, "name", None) or getattr(tc, "tool", None)
+                        args = getattr(tc, "arguments", None)
+                        if args is None and fn is not None:
+                            args = getattr(fn, "arguments", None)
+                        if args is None:
+                            args = getattr(tc, "input", None)
+                        pieces.append(
+                            json.dumps(
+                                {"id": getattr(tc, "id", None), "name": name, "arguments": args},
+                                ensure_ascii=False,
+                            )
+                        )
+
+            out.append({"role": str(role), "content": "\n".join(pieces)})
         return out
 
     async def _count_tokens_via_tokenize(

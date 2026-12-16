@@ -83,6 +83,55 @@ async def test_vllm_request_budget_model_precedence_matches_complete() -> None:
 
 
 @pytest.mark.asyncio
+async def test_vllm_request_budget_includes_top_level_tool_calls_with_empty_content() -> None:
+    captured_messages: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            import json as _json
+
+            payload = _json.loads(request.content.decode("utf-8"))
+            captured_messages.extend(payload["messages"])
+            # Approximate token count proportional to content length so omitted args would be obvious
+            total_chars = sum(len(m.get("content", "")) for m in payload["messages"])
+            return httpx.Response(200, json={"count": max(1, total_chars // 4)})
+        return httpx.Response(404)
+
+    provider = VLLMProvider(
+        base_url="http://127.0.0.1:8004/v1",
+        config={"default_model": "qwen-test", "context_window": 65536},
+    )
+    provider._client = openai.AsyncOpenAI(
+        base_url="http://127.0.0.1:8004/v1",
+        api_key="EMPTY",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        big_arg = "A" * 20_000
+        req = ChatRequest(
+            messages=[
+                Message(
+                    role="assistant",
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "tool": "write_file",
+                            "arguments": {"path": "x.txt", "content": big_arg},
+                        }
+                    ],
+                )
+            ]
+        )
+        decision = await provider.request_budget(req, context_estimate=5000)
+        assert captured_messages
+        assert big_arg in captured_messages[0]["content"]
+        assert decision["estimated_input_tokens"] >= 5000
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_vllm_request_budget_caches_unsupported_tokenize_and_strips_images() -> None:
     calls = 0
 
