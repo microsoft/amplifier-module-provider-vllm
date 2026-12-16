@@ -476,6 +476,9 @@ class VLLMProvider:
         self.timeout = _coerce_float(
             self.config.get("timeout"), key="timeout", default=DEFAULT_TIMEOUT
         )
+        self._tokenize_mode: str | None = None
+        self._tokenize_supports_tools: bool = True
+        self._tokenize_lock: asyncio.Lock | None = None
 
         # Inter-chunk idle timeout for streaming (seconds).
         # Resolution: config -> VLLM_STREAM_IDLE_TIMEOUT env var -> default
@@ -1039,6 +1042,331 @@ class VLLMProvider:
             mo = out_ceiling
 
         return cw, mo
+
+    @staticmethod
+    def _endpoint_origin(base_url: str) -> str:
+        stripped = base_url.rstrip("/")
+        if stripped.endswith("/v1"):
+            return stripped[:-3]
+        return stripped
+
+    @staticmethod
+    def _strip_media_for_budget(dumped_request: Any) -> tuple[Any, int]:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request, 0
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request, 0
+        new_messages = []
+        imgs = 0
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    imgs += 1
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    imgs += 1
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return ({**dumped_request, "messages": new_messages} if changed else dumped_request), imgs
+
+    @staticmethod
+    def _to_chat_tokenize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+        """Project Amplifier messages (including top-level tool_calls) to minimal chat format."""
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            is_dict = isinstance(msg, dict)
+            role = (msg.get("role") if is_dict else getattr(msg, "role", None)) or "user"
+            content = msg.get("content") if is_dict else getattr(msg, "content", None)
+            pieces: list[str] = []
+            if isinstance(content, str):
+                if content:
+                    pieces.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict):
+                        if isinstance(block.get("text"), str):
+                            pieces.append(block["text"])
+                        elif block.get("type") in {"tool_call", "tool_use"}:
+                            pieces.append(
+                                json.dumps(
+                                    {"name": block.get("name"), "input": block.get("input")},
+                                    ensure_ascii=False,
+                                )
+                            )
+                        elif block.get("type") == "tool_result":
+                            pieces.append(str(block.get("output", "")))
+                    else:
+                        if isinstance(getattr(block, "text", None), str):
+                            pieces.append(block.text)
+                        elif getattr(block, "type", None) in {"tool_call", "tool_use"}:
+                            pieces.append(
+                                json.dumps(
+                                    {
+                                        "name": getattr(block, "name", None),
+                                        "input": getattr(block, "input", None),
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
+                        elif getattr(block, "type", None) == "tool_result":
+                            pieces.append(str(getattr(block, "output", "")))
+            elif content is not None:
+                pieces.append(str(content))
+
+            # Include top-level assistant tool_calls (which complete() serializes as function_call items)
+            tool_calls = msg.get("tool_calls") if is_dict else getattr(msg, "tool_calls", None)
+            if isinstance(tool_calls, list) and tool_calls:
+                for tc in tool_calls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        name = tc.get("name") or fn.get("name") or tc.get("tool")
+                        args = tc.get("arguments") if "arguments" in tc else fn.get("arguments")
+                        if args is None and "input" in tc:
+                            args = tc.get("input")
+                        pieces.append(
+                            json.dumps(
+                                {"id": tc.get("id"), "name": name, "arguments": args},
+                                ensure_ascii=False,
+                            )
+                        )
+                    else:
+                        fn = getattr(tc, "function", None)
+                        name = getattr(tc, "name", None) or getattr(fn, "name", None) or getattr(tc, "tool", None)
+                        args = getattr(tc, "arguments", None)
+                        if args is None and fn is not None:
+                            args = getattr(fn, "arguments", None)
+                        if args is None:
+                            args = getattr(tc, "input", None)
+                        pieces.append(
+                            json.dumps(
+                                {"id": getattr(tc, "id", None), "name": name, "arguments": args},
+                                ensure_ascii=False,
+                            )
+                        )
+
+            msg_dict: dict[str, Any] = {"role": str(role), "content": "\n".join(pieces)}
+            if str(role) == "tool":
+                tc_id = msg.get("tool_call_id") if is_dict else getattr(msg, "tool_call_id", None)
+                if isinstance(tc_id, str) and tc_id:
+                    msg_dict["tool_call_id"] = tc_id
+            out.append(msg_dict)
+        return out
+
+    @staticmethod
+    def _to_chat_tokenize_tools(tools: list[Any]) -> list[dict[str, Any]]:
+        """Project ToolSpec list into Chat-Completions tool schema expected by vLLM /tokenize."""
+        out: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                if isinstance(tool.get("function"), dict):
+                    out.append(tool)
+                else:
+                    out.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": tool.get("name", ""),
+                                "description": tool.get("description", ""),
+                                "parameters": tool.get("parameters", {}),
+                            },
+                        }
+                    )
+            else:
+                out.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": getattr(tool, "name", ""),
+                            "description": getattr(tool, "description", "") or "",
+                            "parameters": getattr(tool, "parameters", {}) or {},
+                        },
+                    }
+                )
+        return out
+
+    async def _count_tokens_via_tokenize(
+        self,
+        model: str,
+        wire_messages: list[dict[str, Any]],
+        wire_tools: list[dict[str, Any]] | None,
+    ) -> int | None:
+        if not self.base_url or self._tokenize_mode == "unsupported":
+            return None
+        http_client = getattr(self.client, "_client", None)
+        if http_client is None or not hasattr(http_client, "post"):
+            self._tokenize_mode = "unsupported"
+            return None
+        if wire_tools and not self._tokenize_supports_tools:
+            # Server previously rejected tools on /tokenize; fall back immediately to
+            # the full serialized estimate (which includes all tool schemas) with 0 POSTs.
+            return None
+        origin = self._endpoint_origin(self.base_url)
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        payload: dict[str, Any] = {"model": model, "messages": wire_messages}
+        if wire_tools:
+            payload["tools"] = wire_tools
+        try:
+            tok_timeout = min(self.timeout, 5.0) if self.timeout is not None else 5.0
+            async with asyncio.timeout(tok_timeout):
+                resp = await http_client.post(
+                    f"{origin}/tokenize",
+                    json=payload,
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                if wire_tools and resp.status_code in {400, 422}:
+                    # Cache tool rejection and fall back to the full serialized estimate
+                    # so tool schemas are never omitted from budget accounting.
+                    self._tokenize_supports_tools = False
+                elif resp.status_code in {400, 404, 405, 422, 501}:
+                    self._tokenize_mode = "unsupported"
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            if isinstance(data.get("count"), int) and not isinstance(data.get("count"), bool):
+                raw_count = data["count"]
+                if raw_count > 0 or (raw_count == 0 and not wire_messages):
+                    self._tokenize_mode = "vllm_chat"
+                    return raw_count
+                return None
+            if isinstance(data.get("tokens"), list):
+                tok_len = len(data["tokens"])
+                if tok_len > 0 or not wire_messages:
+                    self._tokenize_mode = "vllm_chat"
+                    return tok_len
+                return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._tokenize_mode is None:
+                self._tokenize_mode = "unsupported"
+            logger.debug("[PROVIDER] vLLM /tokenize unavailable (%s)", type(exc).__name__)
+        return None
+
+    def _build_budget_decision(
+        self,
+        request: ChatRequest,
+        *,
+        model: str,
+        context_estimate: int,
+        options: dict[str, Any],
+        counted_input_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        import math
+
+        context_window, default_output = self._resolve_limits(model)
+        req_out = request.max_output_tokens or options.get("max_output_tokens") or options.get("max_tokens")
+        output_reserve = (
+            int(req_out)
+            if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
+            else default_output
+        )
+        allowance = max(1, context_window - output_reserve)
+        dumped = request.model_dump(mode="json", exclude_none=True)
+        sanitized, image_count = self._strip_media_for_budget(dumped)
+        if (
+            counted_input_tokens is not None
+            and image_count == 0
+            and isinstance(counted_input_tokens, int)
+            and not isinstance(counted_input_tokens, bool)
+            and counted_input_tokens > 0
+        ):
+            # vLLM's /tokenize counts chat-template messages while complete() uses the
+            # Responses API envelope; keep a generous framing margin and report this as
+            # an informed provider estimate rather than claiming exact Responses-API count.
+            margin = max(128, math.ceil(counted_input_tokens * 0.08))
+            estimated = counted_input_tokens + margin
+        else:
+            serialized = len(
+                json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            )
+            estimated = max(context_estimate, math.ceil(serialized / 3.0))
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        return {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(output_reserve),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | Any:
+        """Return preflight input budget using vLLM /tokenize when available."""
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        # Match complete() model resolution: kwargs/options["model"] -> self.default_model
+        model = str(options.get("model") or self.default_model)
+        dumped = request.model_dump(mode="json", exclude_none=True)
+        _, image_count = self._strip_media_for_budget(dumped)
+        if self.base_url and self._tokenize_mode != "unsupported" and image_count == 0:
+
+            async def _count_and_decide() -> dict[str, Any]:
+                chat_msgs = self._to_chat_tokenize_messages(list(request.messages))
+                wire_tools = (
+                    self._to_chat_tokenize_tools(list(request.tools))
+                    if request.tools
+                    else None
+                )
+                counted = await self._count_tokens_via_tokenize(model, chat_msgs, wire_tools)
+                return self._build_budget_decision(
+                    request,
+                    model=model,
+                    context_estimate=context_estimate,
+                    options=options,
+                    counted_input_tokens=counted,
+                )
+
+            return _count_and_decide()
+        return self._build_budget_decision(
+            request,
+            model=model,
+            context_estimate=context_estimate,
+            options=options,
+        )
 
     def _maybe_warn_truncated_input(
         self,
